@@ -1,26 +1,62 @@
 #!/bin/bash
-# Step 2: install AnyDesk (client + privileged helper + system service), set the
-# unattended password, read the id.
+# Redirects below intentionally target /tmp files owned by the runner; sudo
+# does not need to own the redirect target.
+# shellcheck disable=SC2024
+# Step 2: install AnyDesk the same way the official macOS installer does.
 #
-# Why the service: on macOS the unattended password and the listening backend
-# live in the AnyDesk Service. Portable mode (app dragged out of the dmg) has no
-# service, so the CLI answers "Could not connect to the anydesk service" and
-# --set-password can never succeed.
+# The official install is three launchd jobs plus two config files:
 #
-# The official installer blesses its helper with SMJobBless, which pops a GUI
-# authorization dialog that nobody can click on a hosted runner. So we install
-# the already-signed helper ourselves (same files a real install creates), then
-# let the signed app + helper install and start the service over XPC, which does
-# not take an authorization ref. A hand-written daemon plist is the fallback.
+#   /Library/LaunchDaemons/com.philandro.anydesk.Helper.plist    (SMJobBless helper)
+#   /Library/LaunchDaemons/com.philandro.anydesk.service.plist   (root network service)
+#   /Library/LaunchAgents/com.philandro.anydesk.Frontend.plist   (per-user --control agent)
+#   /etc/anydesk/service.conf                                    (id + password hash)
 #
-# Env: ANYDESK_PASSWORD (optional), ANYDESK_ALIAS, TAILSCALE_IP,
-#      HUB_URL, HUB_TOKEN
+# The service plist and the agent plist below are byte-for-byte the templates
+# the signed helper writes (decoded from com.philandro.anydesk.Helper):
+#   service: Label, Disabled=false, RunAtLoad=true, KeepAlive=false,
+#            LaunchOnlyOnce=true, UserName=root, ProgramArguments=[exe,--service]
+#   agent:   same flags, LimitLoadToSessionType=Aqua, ProgramArguments=[exe,--control]
+#
+# Portable mode (app dragged out of the dmg) has no service, so --set-password
+# answers "Could not connect to the anydesk service" and --get-id returns a
+# throw-away portable id. We therefore only trust ids that come from the
+# service config, and we never print a portable id in the banner.
+#
+# Env: ANYDESK_PASSWORD (optional), ANYDESK_ALIAS, ANYDESK_GRANT_TCC,
+#      TAILSCALE_IP, HUB_URL, HUB_TOKEN
 set -euo pipefail
 log() { printf '[anydesk] %s\n' "$*"; }
 
 APP=/Applications/AnyDesk.app
 AD=$APP/Contents/MacOS/AnyDesk
+BUNDLE_ID=com.philandro.anydesk
+SERVICE_LABEL=$BUNDLE_ID.service
+AGENT_LABEL=$BUNDLE_ID.Frontend
+HELPER_LABEL=$BUNDLE_ID.Helper
+SERVICE_PLIST=/Library/LaunchDaemons/$SERVICE_LABEL.plist
+AGENT_PLIST=/Library/LaunchAgents/$AGENT_LABEL.plist
+HELPER_PLIST=/Library/LaunchDaemons/$HELPER_LABEL.plist
+HELPER_DST=/Library/PrivilegedHelperTools/$HELPER_LABEL
 
+if ! sudo -n true 2>/dev/null; then
+  log "passwordless sudo is not available"
+  exit 1
+fi
+
+# --- console user ----------------------------------------------------------
+CONSOLE_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
+case "$CONSOLE_USER" in
+  ''|root|loginwindow) CONSOLE_USER="${SUDO_USER:-runner}" ;;
+esac
+if ! id -u "$CONSOLE_USER" >/dev/null 2>&1; then
+  CONSOLE_USER=runner
+fi
+CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo 501)"
+USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+[ -n "$USER_HOME" ] || USER_HOME="/Users/$CONSOLE_USER"
+log "console user: $CONSOLE_USER (uid $CONSOLE_UID, home $USER_HOME)"
+
+# --- install app -----------------------------------------------------------
 if [ ! -x "$AD" ]; then
   tmp="$(mktemp -d)"
   dmg="$tmp/AnyDesk.dmg"
@@ -40,21 +76,32 @@ if [ ! -x "$AD" ]; then
     hdiutil detach "$mp" >/dev/null 2>&1 || true
     exit 1
   fi
-  rm -rf "$APP"
-  cp -R "$src" /Applications/
+  sudo -n rm -rf "$APP"
+  sudo -n ditto "$src" "$APP"
   hdiutil detach "$mp" >/dev/null 2>&1 || true
   log "copied to /Applications"
-  xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+  sudo -n xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 fi
 
-# run a command in the background and kill it (and its children) after N
-# seconds, so a GUI authorization dialog can never hang the job
+"$AD" --version 2>/dev/null | head -1 | sed 's/^/[anydesk] client /' || true
+
+# register the bundle so TCC / LaunchServices can resolve com.philandro.anydesk
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+[ -x "$LSREGISTER" ] && "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+
+# stale portable state and any preinstalled service config make the CLI answer
+# for the wrong profile, so start from a clean AnyDesk state
+sudo -n rm -rf /var/root/.anydesk "$USER_HOME/.anydesk" /etc/anydesk 2>/dev/null || true
+
+# Run a command with a hard timeout. A runner-owned child can be killed
+# directly; a sudo child cannot, so root CLI calls go through perl's alarm(2),
+# which survives exec and kills the real process.
 run_capped() {
-  secs="$1"
+  local secs="$1"
   shift
   "$@" &
-  p=$!
-  i=0
+  local p=$!
+  local i=0
   while kill -0 "$p" 2>/dev/null; do
     if [ "$i" -ge "$secs" ]; then
       pkill -TERM -P "$p" 2>/dev/null || true
@@ -68,36 +115,105 @@ run_capped() {
   wait "$p"
 }
 
-# --- privileged helper (what SMJobBless would have created) ----------------
-HELPER_SRC=$APP/Contents/Library/LaunchServices/com.philandro.anydesk.Helper
-HELPER_DST=/Library/PrivilegedHelperTools/com.philandro.anydesk.Helper
-HELPER_PLIST=/Library/LaunchDaemons/com.philandro.anydesk.Helper.plist
-SERVICE_PLIST=/Library/LaunchDaemons/com.philandro.anydesk.service.plist
-LABEL_SERVICE=com.philandro.anydesk.service
-
-ensure_helper() {
-  if [ ! -x "$HELPER_DST" ] || ! cmp -s "$HELPER_SRC" "$HELPER_DST"; then
-    log "installing privileged helper"
-    sudo -n mkdir -p /Library/PrivilegedHelperTools
-    sudo -n cp "$HELPER_SRC" "$HELPER_DST"
-    sudo -n chown root:wheel "$HELPER_DST"
-    sudo -n chmod 544 "$HELPER_DST"
+run_root() {
+  local secs="$1"
+  shift
+  if [ -x /usr/bin/perl ]; then
+    sudo -n /usr/bin/perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
   else
-    log "privileged helper already in place"
+    sudo -n "$@"
+  fi
+}
+
+# --- best-effort macOS privacy grants --------------------------------------
+# The hosted image already grants Screen Recording / Accessibility to
+# /bin/bash and osascript, but not to AnyDesk. The user-session control agent
+# is the process that captures and injects, so add AnyDesk to the *user*
+# TCC.db and to replayd's ScreenCaptureApprovals.plist. Failing here is not
+# fatal: the service/id/password still work, but a stream may be black.
+grant_tcc() {
+  db="$USER_HOME/Library/Application Support/com.apple.TCC/TCC.db"
+  if [ ! -f "$db" ]; then
+    log "TCC: user db not found at $db"
+    return 0
+  fi
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    log "TCC: sqlite3 not found"
+    return 0
   fi
 
-  # exact plist SMJobBless writes: label + mach service, executable is
-  # /Library/PrivilegedHelperTools/<label>
-  sudo -n tee "$HELPER_PLIST" >/dev/null <<'PLIST'
+  cp "$db" "$db.ad-bak" 2>/dev/null || true
+
+  # Same designated requirement the helper trusts in SMAuthorizedClients.
+  req='identifier "com.philandro.anydesk" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = KHRWM533LU'
+  csreq_hex="$(printf '%s' "$req" | csreq -r- -t 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+  if [ -n "$csreq_hex" ]; then
+    csreq_sql="X'$csreq_hex'"
+  else
+    csreq_sql=null
+  fi
+
+  now="$(date +%s)"
+  sql="
+    DELETE FROM access WHERE client IN ('$BUNDLE_ID','$APP','$AD');
+    INSERT INTO access (
+      service, client, client_type, auth_value, auth_reason, auth_version,
+      csreq, policy_id, indirect_object_identifier_type,
+      indirect_object_identifier, indirect_object_code_identity, flags,
+      last_modified, pid, pid_version, boot_uuid, last_reminded
+    ) VALUES
+      ('kTCCServiceScreenCapture','$BUNDLE_ID',0,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceAccessibility','$BUNDLE_ID',0,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServicePostEvent','$BUNDLE_ID',0,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceScreenCapture','$APP',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceAccessibility','$APP',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceScreenCapture','$AD',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceAccessibility','$AD',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now);
+  "
+  if sqlite3 "$db" "$sql" 2>/tmp/ad-tcc.err; then
+    log "TCC: granted screen capture / accessibility / post-event (user db)"
+  else
+    log "TCC: sqlite insert failed: $(head -1 /tmp/ad-tcc.err 2>/dev/null || true)"
+  fi
+
+  approvals="$USER_HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
+  mkdir -p "$(dirname "$approvals")" 2>/dev/null || true
+  for key in "$AD" "$BUNDLE_ID" "$APP"; do
+    defaults write "$approvals" "$key" -date "3024-01-01 00:00:00 +0000" 2>/dev/null || true
+  done
+  killall cfprefsd 2>/dev/null || true
+  sudo -n launchctl kickstart -k system/com.apple.tccd 2>/dev/null || true
+  return 0
+}
+
+# --- helper (what SMJobBless would have created) ---------------------------
+install_helper() {
+  src="$APP/Contents/Library/LaunchServices/$HELPER_LABEL"
+  if [ ! -x "$src" ]; then
+    log "helper binary missing at $src"
+    return 1
+  fi
+  log "installing privileged helper"
+  sudo -n mkdir -p /Library/PrivilegedHelperTools
+  sudo -n install -m 544 -o root -g wheel "$src" "$HELPER_DST"
+
+  # SMJobBless writes Label + MachServices + the ProgramArguments for the
+  # installed executable; without ProgramArguments the on-demand helper never
+  # starts and AnyDesk cannot use it.
+  sudo -n tee "$HELPER_PLIST" >/dev/null <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.philandro.anydesk.Helper</string>
+	<string>$HELPER_LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$HELPER_DST</string>
+	</array>
 	<key>MachServices</key>
 	<dict>
-		<key>com.philandro.anydesk.Helper</key>
+		<key>$HELPER_LABEL</key>
 		<true/>
 	</dict>
 </dict>
@@ -106,118 +222,198 @@ PLIST
   sudo -n chown root:wheel "$HELPER_PLIST"
   sudo -n chmod 644 "$HELPER_PLIST"
 
-  sudo -n launchctl bootout system/com.philandro.anydesk.Helper >/dev/null 2>&1 || true
-  if ! out="$(sudo -n launchctl bootstrap system "$HELPER_PLIST" 2>&1)"; then
-    log "helper bootstrap: $out"
-  fi
+  sudo -n launchctl bootout "system/$HELPER_LABEL" >/dev/null 2>&1 || true
+  sudo -n launchctl bootstrap system "$HELPER_PLIST" >/tmp/ad-helper-boot.log 2>&1 || true
   for _ in $(seq 1 10); do
-    sudo -n launchctl print system/com.philandro.anydesk.Helper >/dev/null 2>&1 && break
+    if sudo -n launchctl print "system/$HELPER_LABEL" >/tmp/ad-helper.txt 2>&1; then
+      log "helper loaded"
+      return 0
+    fi
     sleep 1
   done
-  if sudo -n launchctl print system/com.philandro.anydesk.Helper >/dev/null 2>&1; then
-    log "helper loaded"
-  else
-    log "helper NOT loaded"
-  fi
+  log "helper NOT loaded"
+  sed -n '1,30p' /tmp/ad-helper.txt 2>/dev/null || true
+  return 1
 }
 
-# stale portable configs from earlier runs confuse the CLI about whether it is
-# in portable or installed mode
-if [ -n "${HOME:-}" ]; then
-  sudo -n rm -rf "$HOME/.anydesk"
-fi
-sudo -n rm -rf /var/root/.anydesk
-
-ensure_helper
-
-# --- let anydesk install its own service over the helper's xpc -------------
-try_cmd() {
-  label="$1"
-  shift
-  rc=0
-  log "trying $label"
-  if run_capped 90 "$@" >"/tmp/ad-$label.log" 2>&1; then
-    rc=0
-  else
-    rc=$?
-  fi
-  log "$label rc=$rc"
-  sed -n '1,12p' "/tmp/ad-$label.log" 2>/dev/null || true
-}
-
-if [ ! -f "$SERVICE_PLIST" ]; then
-  try_cmd install sudo -n "$AD" --install
-fi
-if [ ! -f "$SERVICE_PLIST" ]; then
-  ensure_helper
-  log "launching frontend before service start"
-  open -a AnyDesk >/dev/null 2>&1 || true
-  sleep 8
-  try_cmd start-service "$AD" --start-service
-fi
-
-# --- fallback: write the daemon plist ourselves ----------------------------
-if [ ! -f "$SERVICE_PLIST" ]; then
-  log "writing service plist manually"
+# --- root service ----------------------------------------------------------
+install_service() {
+  log "writing official service plist"
   sudo -n tee "$SERVICE_PLIST" >/dev/null <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>$LABEL_SERVICE</string>
+	<string>$SERVICE_LABEL</string>
+	<key>Disabled</key>
+	<false/>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>LaunchOnlyOnce</key>
+	<true/>
+	<key>UserName</key>
+	<string>root</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>$AD</string>
 		<string>--service</string>
 	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>MachServices</key>
-	<dict>
-		<key>$LABEL_SERVICE</key>
-		<true/>
-	</dict>
-	<key>StandardOutPath</key>
-	<string>/tmp/anydesk-service.out</string>
-	<key>StandardErrorPath</key>
-	<string>/tmp/anydesk-service.err</string>
 </dict>
 </plist>
 PLIST
   sudo -n chown root:wheel "$SERVICE_PLIST"
   sudo -n chmod 644 "$SERVICE_PLIST"
-fi
 
-log "service plist:"
-sudo -n plutil -p "$SERVICE_PLIST" 2>&1 | sed -n '1,30p' || true
+  sudo -n launchctl bootout "system/$SERVICE_LABEL" >/dev/null 2>&1 || true
+  sudo -n launchctl enable "system/$SERVICE_LABEL" >/dev/null 2>&1 || true
+  sudo -n launchctl bootstrap system "$SERVICE_PLIST" >/tmp/ad-service-boot.log 2>&1 || true
 
-# load/restart it and wait until launchd says it is running
-sudo -n launchctl bootout "system/$LABEL_SERVICE" >/dev/null 2>&1 || true
-sudo -n launchctl enable "system/$LABEL_SERVICE" >/dev/null 2>&1 || true
-if ! out="$(sudo -n launchctl bootstrap system "$SERVICE_PLIST" 2>&1)"; then
-  log "service bootstrap: $out"
-fi
-sudo -n launchctl kickstart -k "system/$LABEL_SERVICE" >/dev/null 2>&1 || true
+  for _ in $(seq 1 30); do
+    sudo -n launchctl print "system/$SERVICE_LABEL" >/tmp/ad-service.txt 2>&1 || true
+    if grep -q 'state = running' /tmp/ad-service.txt; then
+      log "service running"
+      return 0
+    fi
+    sleep 2
+  done
+  log "service NOT running"
+  sed -n '1,60p' /tmp/ad-service.txt 2>/dev/null || true
+  return 1
+}
 
-service_running=0
-for _ in $(seq 1 30); do
-  # shellcheck disable=SC2024 # the redirect is deliberately unprivileged
-  if sudo -n launchctl print "system/$LABEL_SERVICE" >/tmp/ad-svc.txt 2>&1 \
-     && grep -q 'state = running' /tmp/ad-svc.txt; then
-    service_running=1
-    break
+# --- per-user control agent ------------------------------------------------
+install_agent() {
+  log "writing official frontend/control agent plist"
+  sudo -n tee "$AGENT_PLIST" >/dev/null <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$AGENT_LABEL</string>
+	<key>Disabled</key>
+	<false/>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>LaunchOnlyOnce</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$AD</string>
+		<string>--control</string>
+	</array>
+</dict>
+</plist>
+PLIST
+  sudo -n chown root:wheel "$AGENT_PLIST"
+  sudo -n chmod 644 "$AGENT_PLIST"
+
+  sudo -n launchctl bootout "gui/$CONSOLE_UID/$AGENT_LABEL" >/dev/null 2>&1 || true
+  sudo -n launchctl bootstrap "gui/$CONSOLE_UID" "$AGENT_PLIST" >/tmp/ad-agent-boot.log 2>&1 || true
+  sudo -n launchctl enable "gui/$CONSOLE_UID/$AGENT_LABEL" >/dev/null 2>&1 || true
+
+  for _ in $(seq 1 15); do
+    if sudo -n launchctl print "gui/$CONSOLE_UID/$AGENT_LABEL" >/tmp/ad-agent.txt 2>&1; then
+      log "control agent loaded"
+      return 0
+    fi
+    sleep 1
+  done
+  log "control agent NOT loaded"
+  sed -n '1,40p' /tmp/ad-agent.txt 2>/dev/null || true
+  return 1
+}
+
+# --- config helpers --------------------------------------------------------
+service_conf() {
+  sudo -n cat /etc/anydesk/service.conf 2>/dev/null || true
+}
+
+service_conf_value() {
+  local key="$1" val=""
+  val="$(service_conf | sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" | head -1 | tr -d ' \r')"
+  if [ -z "$val" ]; then
+    val="$(sudo -n cat /etc/anydesk/system.conf 2>/dev/null \
+      | sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" | head -1 | tr -d ' \r' || true)"
   fi
-  sleep 2
-done
-if [ "$service_running" = "1" ]; then
-  log "service running"
+  printf '%s' "$val"
+}
+
+service_hash_present() {
+  grep -qE '^[[:space:]]*ad\.anynet\.pwd_hash=.+' < <(service_conf) && return 0
+  sudo -n grep -qE '^[[:space:]]*ad\.anynet\.pwd_hash=.+' /etc/anydesk/system.conf 2>/dev/null
+}
+
+portable_hash_present() {
+  sudo -n grep -qE '^[[:space:]]*ad\.anynet\.pwd_hash=.+' /var/root/.anydesk/service.conf 2>/dev/null && return 0
+  grep -qE '^[[:space:]]*ad\.anynet\.pwd_hash=.+' "$USER_HOME/.anydesk/service.conf" 2>/dev/null
+}
+
+show_conf() {
+  log "service.conf (non-secret keys):"
+  service_conf | grep -E '^[[:space:]]*ad\.(anynet\.(id|alias|relay\.(state|fatal_result|error|type)|last_relay|listen_socket|conn_addrs|direct|keepalive|boot_addrs)|service\.remove_at_start)=' || true
+  if sudo -n test -f /etc/anydesk/system.conf 2>/dev/null; then
+    log "system.conf (non-secret keys):"
+    sudo -n cat /etc/anydesk/system.conf 2>/dev/null \
+      | grep -E '^[[:space:]]*ad\.(anynet\.(id|alias|relay\.(state|fatal_result|error|type)|last_relay|listen_socket|conn_addrs|direct|keepalive|boot_addrs)|service\.remove_at_start)=' || true
+  fi
+  if service_hash_present; then
+    log "password hash: present (service)"
+  else
+    log "password hash: MISSING (service)"
+  fi
+  if portable_hash_present; then
+    log "password hash: also present in a portable profile"
+  fi
+}
+
+show_job() {
+  domain="$1"
+  label="$2"
+  sudo -n launchctl print "$domain/$label" >/tmp/ad-job.txt 2>&1 || true
+  log "launchctl $domain/$label:"
+  grep -E 'state =|pid =|last exit code|program =|arguments =|path =' /tmp/ad-job.txt | sed 's/^[[:space:]]*/  /' | head -20 || true
+}
+
+show_trace() {
+  label="$1"
+  file="/var/log/$label.trace"
+  if sudo -n test -f "$file" 2>/dev/null; then
+    log "trace $file (tail):"
+    sudo -n tail -n 20 "$file" 2>/dev/null | sed 's/^/  /' || true
+  fi
+}
+
+run_cli() {
+  run_root 20 env HOME=/var/root "$AD" "$@"
+}
+
+# --- install order ---------------------------------------------------------
+# Grant privacy access before any AnyDesk process starts, so the first capture
+# does not cache a denial. Off by default: it touches TCC.db and is not needed
+# to get the service online.
+install_helper || log "continuing without the helper"
+if [ "${ANYDESK_GRANT_TCC:-0}" = "1" ]; then
+  grant_tcc
 else
-  log "service not running"
-  sed -n '1,40p' /tmp/ad-svc.txt 2>/dev/null || true
+  log "TCC grant skipped (set ANYDESK_GRANT_TCC=1 to try)"
 fi
+install_service || { show_job system "$SERVICE_LABEL"; exit 1; }
+
+# wait for the service to create its global config
+for _ in $(seq 1 30); do
+  [ -d /etc/anydesk ] && break
+  sleep 1
+done
+
+install_agent || log "continuing without the control agent"
 
 # --- password --------------------------------------------------------------
 pw="${ANYDESK_PASSWORD:-}"
@@ -226,102 +422,139 @@ if [ -z "$pw" ]; then
   log "generated password"
 fi
 
-pw_ok=0
-try_pw() {
-  label="$1"
-  shift
-  rc=0
-  if "$@" >/tmp/ad-setpw.log 2>&1; then
-    log "password set ($label)"
-    pw_ok=1
-    return 0
-  else
-    rc=$?
-    log "$label failed rc=$rc"
-    sed -n '1,5p' /tmp/ad-setpw.log 2>/dev/null || true
-    return 1
-  fi
-}
-
-# give the service a moment to create /etc/anydesk before talking to it
-for _ in $(seq 1 15); do
-  [ -d /etc/anydesk ] && break
-  sleep 2
-done
-
 log "setting password"
-try_pw "sudo+stdin" \
-  sh -c 'printf "%s\n" "$1" | sudo -n env HOME=/var/root "$2" --set-password' _ "$pw" "$AD" || true
-if [ "$pw_ok" != "1" ]; then
-  try_pw "sudo+argv" sudo -n env HOME=/var/root "$AD" --set-password "$pw" || true
-fi
-
-# success is judged by the stored hash, not by an exit code
-if sudo -n grep -qE '^ad\.anynet\.pwd_hash=.+' /etc/anydesk/service.conf 2>/dev/null; then
-  log "password hash present in /etc/anydesk/service.conf"
-  pw_ok=1
-elif sudo -n grep -qE '^ad\.anynet\.pwd_hash=.+' /etc/anydesk/system.conf 2>/dev/null; then
-  log "password hash present in /etc/anydesk/system.conf"
-  pw_ok=1
-elif grep -qE '^ad\.anynet\.pwd_hash=.+' "$HOME/.anydesk/service.conf" 2>/dev/null; then
-  log "password hash present in ~/.anydesk/service.conf (portable)"
-  pw_ok=1
-else
-  log "no password hash found"
-fi
-
-if [ "$pw_ok" != "1" ]; then
-  log "diagnostics:"
-  sed -n '1,40p' /tmp/ad-svc.txt 2>/dev/null || true
-  sudo -n launchctl print-disabled system 2>&1 | grep -i anydesk || true
-  sudo -n ls -la /Library/LaunchDaemons 2>&1 | grep -i anydesk || true
-  sudo -n ls -la /etc/anydesk 2>&1 | sed -n '1,12p' || true
-  pgrep -laf AnyDesk || true
-  sudo -n tail -n 15 /tmp/anydesk-service.err 2>/dev/null || true
-  sudo -n tail -n 15 /var/log/com.philandro.anydesk.service.trace 2>/dev/null || true
-fi
-
-# --- frontend + id ---------------------------------------------------------
-log "launching frontend"
-open -a AnyDesk >/dev/null 2>&1 || true
-for _ in $(seq 1 15); do
-  pgrep -x AnyDesk >/dev/null && break
-  sleep 2
-done
-
-if [ -n "${ANYDESK_ALIAS:-}" ]; then
-  sudo -n env HOME=/var/root "$AD" --set-alias "$ANYDESK_ALIAS" >/dev/null 2>&1 || true
-fi
-
-log "fetching id"
-id=""
-for i in $(seq 1 45); do
-  id="$(sudo -n env HOME=/var/root "$AD" --get-id 2>/dev/null | head -1 | tr -d ' \r' || true)"
-  if [ -z "$id" ] || [ "$id" = "0" ]; then
-    id="$("$AD" --get-id 2>/dev/null | head -1 | tr -d ' \r' || true)"
-  fi
-  if [ -n "$id" ] && [ "$id" != "0" ]; then
+pw_ok=0
+for i in $(seq 1 30); do
+  printf '%s\n' "$pw" | run_root 20 env HOME=/var/root "$AD" --set-password \
+    >/tmp/ad-setpw.log 2>&1 || true
+  if service_hash_present; then
+    log "password set (service hash present, attempt $i)"
+    pw_ok=1
     break
   fi
-  if [ "$i" = "15" ]; then
-    log "still no id; re-opening frontend"
-    open -a AnyDesk >/dev/null 2>&1 || true
+  if [ "$i" = "1" ] || [ "$((i % 5))" = "0" ]; then
+    log "set-password attempt $i: $(head -1 /tmp/ad-setpw.log 2>/dev/null || true)"
   fi
-  sleep 4
+  sleep 2
 done
-if [ -z "$id" ] || [ "$id" = "0" ]; then
-  log "no id assigned"
-  exit 1
-fi
-log "valid id found: $id"
-echo "::notice title=AnyDesk id::$id"
 
 if [ "$pw_ok" != "1" ]; then
-  pw="UNSET - accept session manually"
+  log "could not set the service password"
+  if portable_hash_present; then
+    log "the hash landed in a portable profile, not in the service config"
+  fi
+  show_conf
+  show_job system "$SERVICE_LABEL"
+  show_trace "$SERVICE_LABEL"
+  show_trace "$HELPER_LABEL"
+  pgrep -laf AnyDesk 2>/dev/null || true
+  exit 1
 fi
 
+# --- id --------------------------------------------------------------------
+if [ -n "${ANYDESK_ALIAS:-}" ]; then
+  run_cli --set-alias "$ANYDESK_ALIAS" >/dev/null 2>&1 || true
+fi
+
+service_id=""
+for i in $(seq 1 60); do
+  service_id="$(service_conf_value ad.anynet.id)"
+  if [ -n "$service_id" ] && [ "$service_id" != "0" ]; then
+    break
+  fi
+  service_id=""
+  sleep 2
+done
+
+cli_service_id="$(run_cli --get-id 2>/dev/null | head -1 | tr -d ' \r' || true)"
+cli_user_id="$(run_capped 20 "$AD" --get-id 2>/dev/null | head -1 | tr -d ' \r' || true)"
+
+if [ -z "$service_id" ] && service_hash_present; then
+  service_id="$cli_service_id"
+fi
+
+case "$service_id" in
+  ''|0|*[!0-9]*)
+    log "no valid service id (service='$service_id' cli_root='$cli_service_id' cli_user='$cli_user_id')"
+    show_conf
+    show_job system "$SERVICE_LABEL"
+    show_trace "$SERVICE_LABEL"
+    pgrep -laf AnyDesk 2>/dev/null || true
+    exit 1
+    ;;
+esac
+
+log "service id: $service_id"
+log "cli id as root: ${cli_service_id:-none}"
+log "cli id as user: ${cli_user_id:-none} (portable, not published)"
+echo "::notice title=AnyDesk id::$service_id"
+
+# --- online status ---------------------------------------------------------
+root_status=""
+for i in $(seq 1 30); do
+  root_status="$(run_cli --get-status 2>/dev/null | head -1 | tr -d '\r' || true)"
+  case "$root_status" in
+    *[Oo]nline*|*[Cc]onnected*|*[Rr]eady*) break ;;
+  esac
+  sleep 2
+done
+[ -n "$root_status" ] || root_status=unknown
+status="$root_status"
+
+# The root CLI and the console-user CLI can see different instances. Log both,
+# and trust an online answer from either one.
+user_status="$(run_capped 20 "$AD" --get-status 2>/dev/null | head -1 | tr -d '\r' || true)"
+if grep -qiE 'online|connected|ready' <<< "$user_status"; then
+  status="$user_status"
+fi
+
+relay_state="$(service_conf_value ad.anynet.relay.state)"
+relay_result="$(service_conf_value ad.anynet.relay.fatal_result)"
+relay_error="$(service_conf_value ad.anynet.relay.error)"
+last_relay="$(service_conf_value ad.anynet.last_relay)"
+listen_socket="$(service_conf_value ad.anynet.listen_socket)"
+
+log "status (root): ${root_status}"
+log "status (user): ${user_status:-none}"
+log "relay state: ${relay_state:-unknown}"
+log "relay fatal result: ${relay_result:-none}"
+log "relay error: ${relay_error:-none}"
+log "last relay: ${last_relay:-unknown}"
+log "listen socket: ${listen_socket:-unknown}"
+
+# AnyDesk reports network close reasons as anynet_closed / anynet_closed_api /
+# anynet_closed_user. If we see one, dump the evidence instead of a green banner.
+case "$status $relay_state" in
+  *anynet_closed*|*anynet_disconnected*|*offline*|*OFFLINE*)
+    log "WARNING: the service is not online"
+    show_conf
+    show_job system "$SERVICE_LABEL"
+    show_job gui/$CONSOLE_UID "$AGENT_LABEL"
+    show_trace "$SERVICE_LABEL"
+    show_trace "$AGENT_LABEL"
+    show_trace "$HELPER_LABEL"
+    pgrep -laf AnyDesk 2>/dev/null || true
+    ;;
+esac
+
+# reachability of the AnyDesk bootstrap host (does not depend on the id)
+if command -v nc >/dev/null 2>&1; then
+  if nc -z -G 5 boot.net.anydesk.com 443 >/dev/null 2>&1; then
+    log "boot.net.anydesk.com:443 reachable"
+  else
+    log "boot.net.anydesk.com:443 NOT reachable"
+  fi
+fi
+
+# --- export ----------------------------------------------------------------
 if [ -n "${GITHUB_ENV:-}" ]; then
-  { echo "ANYDESK_ID=$id"; echo "ANYDESK_PW=$pw"; } >> "$GITHUB_ENV"
+  {
+    echo "ANYDESK_ID=$service_id"
+    echo "ANYDESK_PW=$pw"
+    echo "ANYDESK_STATUS=$status"
+    echo "ANYDESK_RELAY_STATE=${relay_state:-unknown}"
+    echo "ANYDESK_SERVICE_ID=$service_id"
+  } >> "$GITHUB_ENV"
 fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
@@ -329,14 +562,18 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo ""
     echo "| field | value |"
     echo "|---|---|"
-    echo "| anydesk id | \`$id\` |"
+    echo "| anydesk id | \`$service_id\` |"
+    echo "| status | \`$status\` |"
+    echo "| relay state | \`${relay_state:-unknown}\` |"
     echo "| password | \`$pw\` |"
-    echo "| alias | ${ANYDESK_ALIAS:-—} |"
-    echo "| tailscale | ${TAILSCALE_IP:-—} |"
+    echo "| alias | ${ANYDESK_ALIAS:--} |"
+    echo "| tailscale | ${TAILSCALE_IP:--} |"
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
 if [ -n "${HUB_URL:-}" ] && [ -n "${HUB_TOKEN:-}" ]; then
   bash "${GITHUB_WORKSPACE:-.}/.github/workflows/scripts/report.sh" \
-    macos "$id" "${TAILSCALE_IP:-}" "$(hostname)" || log "hub report failed"
+    macos "$service_id" "${TAILSCALE_IP:-}" "$(hostname)" || log "hub report failed"
 fi
+
+log "done: id=$service_id status=$status relay=${relay_state:-unknown}"
