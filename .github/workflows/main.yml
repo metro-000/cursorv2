@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       lane:
-        description: which lane to run
+        description: lane to run
         type: choice
         options: [windows, macos, both]
         default: windows
@@ -51,11 +51,49 @@ jobs:
         run: ./lanes/windows/keepalive.ps1 -Hours ${{ inputs.hours }}
 
   # ---------------------------------------------------------------------------
+  # PREFLIGHT — fails fast on a hosted runner instead of queueing forever when
+  # no KVM runner exists. Requires repo variable MACOS_RUNNER_LABELS.
+  # ---------------------------------------------------------------------------
+  preflight:
+    if: ${{ inputs.lane == 'macos' || inputs.lane == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: runner labels configured
+        env:
+          LABELS: ${{ vars.MACOS_RUNNER_LABELS }}
+        run: |
+          python3 - "$LABELS" <<'PY'
+          import json
+          import sys
+
+          raw = sys.argv[1] if len(sys.argv) > 1 else ""
+          if not raw:
+              sys.exit(
+                  "MACOS_RUNNER_LABELS is not set. "
+                  "Repo Settings > Secrets and variables > Actions > Variables. "
+                  'Example: ["self-hosted","linux","x64","kvm"]'
+              )
+          try:
+              labels = json.loads(raw)
+          except Exception:
+              sys.exit(f"MACOS_RUNNER_LABELS is not valid JSON: {raw!r}")
+          if not isinstance(labels, list) or not labels:
+              sys.exit("MACOS_RUNNER_LABELS must be a non-empty JSON array")
+          if not all(isinstance(x, str) and x for x in labels):
+              sys.exit("MACOS_RUNNER_LABELS must contain only non-empty strings")
+          if "self-hosted" not in labels:
+              sys.exit("MACOS_RUNNER_LABELS must include 'self-hosted'")
+          print("runner labels:", labels)
+          PY
+
+  # ---------------------------------------------------------------------------
   # macOS LANE — self-hosted Linux box with /dev/kvm, boots OSX-KVM headless
   # ---------------------------------------------------------------------------
   macos:
-    if: ${{ inputs.lane == 'macos' || inputs.lane == 'both' }}
-    runs-on: [self-hosted, linux, x64, kvm]
+    needs: preflight
+    if: ${{ needs.preflight.result == 'success' }}
+    runs-on: ${{ fromJSON(vars.MACOS_RUNNER_LABELS) }}
     timeout-minutes: 720
     concurrency:
       group: lane-macos
