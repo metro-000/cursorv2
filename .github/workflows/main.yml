@@ -51,15 +51,18 @@ jobs:
         run: ./lanes/windows/keepalive.ps1 -Hours ${{ inputs.hours }}
 
   # ---------------------------------------------------------------------------
-  # PREFLIGHT — fails fast on a hosted runner instead of queueing forever when
-  # no KVM runner exists. Requires repo variable MACOS_RUNNER_LABELS.
+  # PREFLIGHT — the macos lane needs YOUR kvm box. Fails fast with the reason
+  # instead of leaving macos queued forever.
+  #   required: repo variable MACOS_RUNNER_LABELS
+  #   optional: secret RUNNER_ADMIN_TOKEN (repo Administration read) to verify
+  #             a matching runner is online right now
   # ---------------------------------------------------------------------------
   preflight:
     if: ${{ inputs.lane == 'macos' || inputs.lane == 'both' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: runner labels configured
+      - name: validate runner labels
         env:
           LABELS: ${{ vars.MACOS_RUNNER_LABELS }}
         run: |
@@ -70,9 +73,9 @@ jobs:
           raw = sys.argv[1] if len(sys.argv) > 1 else ""
           if not raw:
               sys.exit(
-                  "MACOS_RUNNER_LABELS is not set. "
-                  "Repo Settings > Secrets and variables > Actions > Variables. "
-                  'Example: ["self-hosted","linux","x64","kvm"]'
+                  "MACOS_RUNNER_LABELS is not set. No KVM host is attached to this repo. "
+                  "Either register one (Settings > Actions > Runners > New self-hosted runner, "
+                  "labels: kvm) and then set the variable, or dispatch lane=windows."
               )
           try:
               labels = json.loads(raw)
@@ -85,6 +88,36 @@ jobs:
           if "self-hosted" not in labels:
               sys.exit("MACOS_RUNNER_LABELS must include 'self-hosted'")
           print("runner labels:", labels)
+          PY
+
+      - name: verify a matching runner is online
+        env:
+          TOKEN:  ${{ secrets.RUNNER_ADMIN_TOKEN }}
+          LABELS: ${{ vars.MACOS_RUNNER_LABELS }}
+          REPO:   ${{ github.repository }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::RUNNER_ADMIN_TOKEN not set; cannot verify the runner is online"
+            exit 0
+          fi
+          export GH_TOKEN="$TOKEN"
+          gh api "repos/$REPO/actions/runners?per_page=100" > /tmp/runners.json
+          python3 - "$LABELS" <<'PY'
+          import json
+          import sys
+
+          want = set(json.loads(sys.argv[1]))
+          with open("/tmp/runners.json", encoding="utf-8") as fh:
+              runners = json.load(fh).get("runners", [])
+          online = [
+              r for r in runners
+              if r.get("status") == "online"
+              and want.issubset({lbl["name"] for lbl in r.get("labels", [])})
+          ]
+          if not online:
+              seen = ", ".join(f'{r.get("name")}({r.get("status")})' for r in runners) or "none"
+              sys.exit(f"no online runner matches {sorted(want)}; registered: {seen}")
+          print("online runner:", ", ".join(r["name"] for r in online))
           PY
 
   # ---------------------------------------------------------------------------
