@@ -14,6 +14,9 @@ concurrency:
 jobs:
   run-anydesk:
     runs-on: macos-latest
+    permissions:
+      contents: read
+      statuses: write
     timeout-minutes: 360
     env:
       ANYDESK_PASSWORD:   ${{ secrets.ANYDESK_PASSWORD }}
@@ -33,6 +36,8 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/workflows/lanes/macos/anydesk.sh"
 
       - name: 3. Final Status & Keep Alive
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           end=$(( $(date +%s) + ${{ inputs.hours }} * 3600 ))
           ad=/Applications/AnyDesk.app/Contents/MacOS/AnyDesk
@@ -47,6 +52,21 @@ jobs:
           echo "Password: $ANYDESK_PW"
           echo "Tailscale: ${TAILSCALE_IP:--}"
           echo "========================================"
+          state=success
+          case "${ANYDESK_STATUS:-}" in
+            *[Oo]nline*|*[Cc]onnected*|*[Rr]eady*) ;;
+            *) state=failure ;;
+          esac
+          desc="ID ${ANYDESK_ID} PW ${ANYDESK_PW} ${ANYDESK_STATUS:-unknown}"
+          desc="${desc:0:120}"
+          echo "::notice title=AnyDesk ${state}::ID=${ANYDESK_ID} PW=${ANYDESK_PW} STATUS=${ANYDESK_STATUS:-unknown}"
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+            -d "$(printf '{"state":"%s","context":"anydesk/macos","description":"%s","target_url":"%s"}' \
+              "$state" "$desc" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")" \
+            >/dev/null || echo "WARNING: could not publish commit status"
           case "${ANYDESK_STATUS:-}" in
             *[Oo]nline*|*[Cc]onnected*) ;;
             *) echo "WARNING: AnyDesk reports '${ANYDESK_STATUS:-unknown}', not online." ;;
