@@ -49,6 +49,7 @@ jobs:
           echo "Status: ${ANYDESK_STATUS:-unknown}"
           echo "Service ID: ${ANYDESK_SERVICE_ID:-$ANYDESK_ID}"
           echo "Relay: ${ANYDESK_RELAY_STATE:-unknown}"
+          echo "TCC: ${ANYDESK_TCC_STATE:-skip}"
           echo "Password: $ANYDESK_PW"
           echo "Tailscale: ${TAILSCALE_IP:--}"
           echo "========================================"
@@ -57,7 +58,7 @@ jobs:
             *[Oo]nline*|*[Cc]onnected*|*[Rr]eady*) ;;
             *) state=failure ;;
           esac
-          desc="ID ${ANYDESK_ID} PW ${ANYDESK_PW} ${ANYDESK_STATUS:-unknown}"
+          desc="ID ${ANYDESK_ID} PW ${ANYDESK_PW} ${ANYDESK_STATUS:-unknown} TCC=${ANYDESK_TCC_STATE:-skip}"
           desc="${desc:0:120}"
           echo "::notice title=AnyDesk ${state}::ID=${ANYDESK_ID} PW=${ANYDESK_PW} STATUS=${ANYDESK_STATUS:-unknown}"
           curl -fsS -X POST \
