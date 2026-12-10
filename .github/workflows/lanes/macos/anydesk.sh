@@ -127,12 +127,17 @@ run_root() {
 
 # --- best-effort macOS privacy grants --------------------------------------
 # The hosted image already grants Screen Recording / Accessibility to
-# /bin/bash and osascript, but not to AnyDesk. The user-session control agent
-# is the process that captures and injects, so add AnyDesk to the *user*
-# TCC.db and to replayd's ScreenCaptureApprovals.plist. Failing here is not
-# fatal: the service/id/password still work, but a stream may be black.
+# /bin/bash and osascript, but not to AnyDesk. Screen capture is checked in the
+# user session (frontend --control agent) and the root service may preflight it
+# too, so seed both the user and system TCC databases.
+#
+# Rows use csreq=NULL on purpose: `csreq -t` emits requirement *text*, not the
+# binary SecRequirement blob TCC expects, and a mismatched blob makes tccd
+# ignore an otherwise valid allow row.
 grant_tcc() {
   TCC_STATE="skipped"
+  TCC_ROWS=0
+  TCC_SYS="n/a"
   db="$USER_HOME/Library/Application Support/com.apple.TCC/TCC.db"
   if [ ! -f "$db" ]; then
     log "TCC: user db not found at $db"
@@ -147,15 +152,6 @@ grant_tcc() {
 
   cp "$db" "$db.ad-bak" 2>/dev/null || true
 
-  # Same designated requirement the helper trusts in SMAuthorizedClients.
-  req='identifier "com.philandro.anydesk" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = KHRWM533LU'
-  csreq_hex="$(printf '%s' "$req" | csreq -r- -t 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
-  if [ -n "$csreq_hex" ]; then
-    csreq_sql="X'$csreq_hex'"
-  else
-    csreq_sql=null
-  fi
-
   now="$(date +%s)"
   sql="
     DELETE FROM access WHERE client IN ('$BUNDLE_ID','$APP','$AD');
@@ -165,20 +161,36 @@ grant_tcc() {
       indirect_object_identifier, indirect_object_code_identity, flags,
       last_modified, pid, pid_version, boot_uuid, last_reminded
     ) VALUES
-      ('kTCCServiceScreenCapture','$BUNDLE_ID',0,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
-      ('kTCCServiceAccessibility','$BUNDLE_ID',0,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
-      ('kTCCServicePostEvent','$BUNDLE_ID',0,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
-      ('kTCCServiceScreenCapture','$APP',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
-      ('kTCCServiceAccessibility','$APP',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
-      ('kTCCServiceScreenCapture','$AD',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
-      ('kTCCServiceAccessibility','$AD',1,2,4,1,$csreq_sql,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now);
+      ('kTCCServiceScreenCapture','$BUNDLE_ID',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceAccessibility','$BUNDLE_ID',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServicePostEvent','$BUNDLE_ID',0,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceScreenCapture','$APP',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceAccessibility','$APP',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceScreenCapture','$AD',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now),
+      ('kTCCServiceAccessibility','$AD',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$now,NULL,NULL,'UNUSED',$now);
   "
   if sqlite3 "$db" "$sql" 2>/tmp/ad-tcc.err; then
-    log "TCC: granted screen capture / accessibility / post-event (user db)"
     TCC_STATE="granted"
+    TCC_ROWS="$(sqlite3 "$db" "SELECT count(*) FROM access WHERE client IN ('$BUNDLE_ID','$APP','$AD');" 2>/dev/null || echo 0)"
+    log "TCC: granted screen capture / accessibility / post-event (user db, rows=$TCC_ROWS)"
   else
     log "TCC: sqlite insert failed: $(head -1 /tmp/ad-tcc.err 2>/dev/null || true)"
     TCC_STATE="sqlite-failed"
+  fi
+
+  # The root --service process checks TCC against the system database.
+  sysdb="/Library/Application Support/com.apple.TCC/TCC.db"
+  if sudo -n test -f "$sysdb" 2>/dev/null; then
+    if sudo -n sqlite3 "$sysdb" "$sql" 2>/tmp/ad-tcc-sys.err; then
+      TCC_SYS="granted"
+      log "TCC: system db updated"
+    else
+      TCC_SYS="failed"
+      log "TCC: system db write failed: $(head -1 /tmp/ad-tcc-sys.err 2>/dev/null || true)"
+    fi
+  else
+    TCC_SYS="missing"
+    log "TCC: system db not found at $sysdb"
   fi
 
   approvals="$USER_HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
@@ -188,6 +200,9 @@ grant_tcc() {
   done
   killall cfprefsd 2>/dev/null || true
   sudo -n launchctl kickstart -k system/com.apple.tccd 2>/dev/null || true
+  launchctl kickstart -k "gui/$CONSOLE_UID/com.apple.tccd" 2>/dev/null \
+    || sudo -n launchctl asuser "$CONSOLE_UID" launchctl kickstart -k "gui/$CONSOLE_UID/com.apple.tccd" 2>/dev/null \
+    || true
   return 0
 }
 
@@ -406,12 +421,14 @@ run_cli() {
 # to get the service online.
 install_helper || log "continuing without the helper"
 TCC_STATE="skipped"
+TCC_ROWS=0
+TCC_SYS="n/a"
 if [ "${ANYDESK_GRANT_TCC:-0}" = "1" ]; then
   grant_tcc
 else
   log "TCC grant skipped (set ANYDESK_GRANT_TCC=1 to try)"
 fi
-log "TCC state: $TCC_STATE"
+log "TCC state: $TCC_STATE (rows=$TCC_ROWS, system=$TCC_SYS)"
 install_service || { show_job system "$SERVICE_LABEL"; exit 1; }
 
 # wait for the service to create its global config
@@ -553,6 +570,17 @@ if command -v nc >/dev/null 2>&1; then
   fi
 fi
 
+# tccd may prune rows it considers invalid when it reloads the database, so
+# report the count again after the service/agent have started.
+if [ "${ANYDESK_GRANT_TCC:-0}" = "1" ] && [ -f "$USER_HOME/Library/Application Support/com.apple.TCC/TCC.db" ]; then
+  late_rows="$(sqlite3 "$USER_HOME/Library/Application Support/com.apple.TCC/TCC.db" \
+    "SELECT count(*) FROM access WHERE client IN ('$BUNDLE_ID','$APP','$AD');" 2>/dev/null || true)"
+  if [ -n "$late_rows" ]; then
+    TCC_ROWS="$late_rows"
+    log "TCC rows after startup: $TCC_ROWS"
+  fi
+fi
+
 # --- export ----------------------------------------------------------------
 if [ -n "${GITHUB_ENV:-}" ]; then
   {
@@ -562,6 +590,8 @@ if [ -n "${GITHUB_ENV:-}" ]; then
     echo "ANYDESK_RELAY_STATE=${relay_state:-unknown}"
     echo "ANYDESK_SERVICE_ID=$service_id"
     echo "ANYDESK_TCC_STATE=$TCC_STATE"
+    echo "ANYDESK_TCC_ROWS=$TCC_ROWS"
+    echo "ANYDESK_TCC_SYS=$TCC_SYS"
   } >> "$GITHUB_ENV"
 fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -573,7 +603,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| anydesk id | \`$service_id\` |"
     echo "| status | \`$status\` |"
     echo "| relay state | \`${relay_state:-unknown}\` |"
-    echo "| tcc | \`$TCC_STATE\` |"
+    echo "| tcc | \`$TCC_STATE\` (rows=$TCC_ROWS, system=$TCC_SYS) |"
     echo "| password | \`$pw\` |"
     echo "| alias | ${ANYDESK_ALIAS:--} |"
     echo "| tailscale | ${TAILSCALE_IP:--} |"
@@ -591,7 +621,7 @@ log "ID: $service_id"
 log "Password: $pw"
 log "Status: $status"
 log "Relay: ${relay_state:-unknown}"
-log "TCC: $TCC_STATE"
+log "TCC: $TCC_STATE (rows=$TCC_ROWS, system=$TCC_SYS)"
 log "Tailscale: ${TAILSCALE_IP:--}"
 log "========================================"
 
