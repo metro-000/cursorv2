@@ -1,0 +1,129 @@
+name: hybrid
+
+on:
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: which lane to run
+        type: choice
+        options: [windows, macos, both]
+        default: windows
+      version:
+        description: macOS shortname (only used by macos lane)
+        type: choice
+        options: [ventura, sonoma, monterey, big-sur, catalina]
+        default: ventura
+      hours:
+        description: keepalive duration (hours)
+        default: '6'
+
+concurrency:
+  group: hybrid-${{ inputs.lane }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # WINDOWS LANE — ephemeral windows runner, AnyDesk punches out, reachable by ID
+  # ---------------------------------------------------------------------------
+  windows:
+    if: ${{ inputs.lane == 'windows' || inputs.lane == 'both' }}
+    runs-on: windows-latest
+    timeout-minutes: 480
+    concurrency:
+      group: lane-windows
+      cancel-in-progress: true
+    env:
+      TAILSCALE_AUTHKEY:  ${{ secrets.TAILSCALE_AUTHKEY }}
+      TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
+      ANYDESK_PASSWORD:   ${{ secrets.ANYDESK_PASSWORD }}
+      ANYDESK_ALIAS:      ${{ vars.ANYDESK_ALIAS }}
+      HUB_URL:            ${{ secrets.HUB_URL }}
+      HUB_TOKEN:          ${{ secrets.HUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install + register anydesk
+        shell: pwsh
+        run: ./lanes/windows/install-anydesk.ps1
+
+      - name: keepalive
+        shell: pwsh
+        run: ./lanes/windows/keepalive.ps1 -Hours ${{ inputs.hours }}
+
+  # ---------------------------------------------------------------------------
+  # macOS LANE — self-hosted Linux box with /dev/kvm, boots OSX-KVM headless
+  # ---------------------------------------------------------------------------
+  macos:
+    if: ${{ inputs.lane == 'macos' || inputs.lane == 'both' }}
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 720
+    concurrency:
+      group: lane-macos
+      cancel-in-progress: true
+    env:
+      TAILSCALE_AUTHKEY:  ${{ secrets.TAILSCALE_AUTHKEY }}
+      TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
+      ANYDESK_PASSWORD:   ${{ secrets.ANYDESK_PASSWORD }}
+      ANYDESK_ALIAS:      ${{ vars.ANYDESK_ALIAS }}
+      HUB_URL:            ${{ secrets.HUB_URL }}
+      HUB_TOKEN:          ${{ secrets.HUB_TOKEN }}
+      MAC_HOST:           127.0.0.1
+      MAC_USER:           ${{ secrets.MAC_USER }}
+      MAC_PASS:           ${{ secrets.MAC_PASS }}
+      SSH_PORT:           '2222'
+      ALLOCATED_RAM:      '8192'
+      CPU_CORES:          '4'
+      CPU_THREADS:        '4'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ensure installer media
+        run: |
+          # create only what is missing; never touch an installed disk
+          if [ ! -f OSX-master/BaseSystem.img ]; then
+            chmod +x OSX-master/fetch-macOS-v2.py
+            ( cd OSX-master \
+              && ./fetch-macOS-v2.py --short=${{ inputs.version }} \
+              && qemu-img convert BaseSystem.dmg -O raw BaseSystem.img )
+          fi
+          if [ ! -f OSX-master/mac_hdd_ng.img ]; then
+            qemu-img create -f qcow2 OSX-master/mac_hdd_ng.img 128G
+          fi
+          ls -lh OSX-master/*.img
+
+      - name: boot guest
+        run: |
+          nohup bash lanes/macos/boot.sh > lanes/macos/boot.log 2>&1 &
+          echo $! > lanes/macos/.boot.pid
+          sleep 5
+          kill -0 "$(cat lanes/macos/.boot.pid)"
+
+      - name: wait for guest ssh
+        run: |
+          for _ in $(seq 1 90); do
+            if nc -z 127.0.0.1 "${SSH_PORT}" 2>/dev/null; then echo "ssh up"; exit 0; fi
+            sleep 10
+          done
+          echo "guest ssh never came up" >&2
+          tail -n 50 lanes/macos/boot.log >&2 || true
+          echo "fresh guest: install macOS over VNC once (make mac-install) and enable Remote Login" >&2
+          exit 1
+
+      - name: provision guest
+        run: bash lanes/macos/provision.sh
+
+      - name: keepalive
+        run: |
+          end=$(( $(date +%s) + ${{ inputs.hours }} * 3600 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            if ! kill -0 "$(cat lanes/macos/.boot.pid)" 2>/dev/null; then
+              echo "guest exited"; exit 1
+            fi
+            date -u
+            sleep 300
+          done
+
+      - name: teardown
+        if: always()
+        run: |
+          [ -f lanes/macos/.boot.pid ] && kill "$(cat lanes/macos/.boot.pid)" 2>/dev/null || true
