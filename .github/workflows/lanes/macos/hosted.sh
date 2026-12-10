@@ -1,5 +1,8 @@
-# lanes/macos/hosted.sh
+# .github/workflows/lanes/macos/hosted.sh  (full replacement)
 #!/bin/bash
+# Hosted macOS lane: install AnyDesk on the runner itself, punch out, report.
+# Env: ANYDESK_PASSWORD, ANYDESK_ALIAS, TAILSCALE_AUTHKEY, TAILSCALE_HOSTNAME,
+#      HUB_URL, HUB_TOKEN, GITHUB_ENV, GITHUB_STEP_SUMMARY
 set -euo pipefail
 
 log() { printf '[macos-lane] %s\n' "$*"; }
@@ -11,12 +14,21 @@ ts_ip=""
 # --- anydesk ---------------------------------------------------------------
 AD=/Applications/AnyDesk.app/Contents/MacOS/AnyDesk
 if [ ! -x "$AD" ]; then
-  dmg="$(mktemp -d)/AnyDesk.dmg"
+  tmp="$(mktemp -d)"
+  dmg="$tmp/AnyDesk.dmg"
+  mp="$tmp/mnt"
+  mkdir -p "$mp"
   curl -fsSL -o "$dmg" https://download.anydesk.com/anydesk.dmg
-  mnt="$(hdiutil attach "$dmg" -nobrowse -quiet | awk 'END {print $NF}')"
+  hdiutil attach "$dmg" -nobrowse -mountpoint "$mp" >/dev/null
+  src="$(find "$mp" -maxdepth 3 -name AnyDesk.app -type d | head -1)"
+  if [ -z "$src" ]; then
+    log "AnyDesk.app not found inside the dmg"
+    hdiutil detach "$mp" >/dev/null 2>&1 || true
+    exit 1
+  fi
   rm -rf /Applications/AnyDesk.app
-  cp -R "$mnt/AnyDesk.app" /Applications/
-  hdiutil detach "$mnt" -quiet || true
+  cp -R "$src" /Applications/
+  hdiutil detach "$mp" >/dev/null 2>&1 || true
   xattr -dr com.apple.quarantine /Applications/AnyDesk.app 2>/dev/null || true
 fi
 
@@ -74,7 +86,8 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 if [ -n "${HUB_URL:-}" ] && [ -n "${HUB_TOKEN:-}" ]; then
-  bash scripts/report.sh macos "$id" "$ts_ip" "$(hostname)" || log "hub report failed"
+  bash "${GITHUB_WORKSPACE:-.}/.github/workflows/scripts/report.sh" \
+    macos "$id" "$ts_ip" "$(hostname)" || log "hub report failed"
 fi
 
 log "id=$id — first connection must approve Screen Recording + Accessibility"
