@@ -26,6 +26,7 @@ jobs:
       TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
       HUB_URL:            ${{ secrets.HUB_URL }}
       HUB_TOKEN:          ${{ secrets.HUB_TOKEN }}
+      OPEN_APPS:          ${{ vars.OPEN_APPS }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +36,48 @@ jobs:
       - name: 2. Official AnyDesk Installation & Logic
         run: bash "$GITHUB_WORKSPACE/.github/workflows/lanes/macos/anydesk.sh"
 
-      - name: 3. Final Status & Keep Alive
+      - name: 3. Install OpenCode
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          echo "downloading OpenCode Desktop"
+          curl -fL --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 5 \
+            -o "$tmp/opencode.dmg" \
+            https://opencode.ai/update/api/latest/desktop/opencode/opencode-desktop-mac-arm64.dmg
+          mp="$tmp/mnt"
+          mkdir -p "$mp"
+          hdiutil attach "$tmp/opencode.dmg" -nobrowse -noautoopen -noverify -mountpoint "$mp" </dev/null >/dev/null
+          src="$(find "$mp" -maxdepth 3 -name '*.app' -type d | head -1)"
+          if [ -z "$src" ]; then
+            echo "ERROR: no .app found in the OpenCode dmg"
+            hdiutil detach "$mp" >/dev/null 2>&1 || true
+            exit 1
+          fi
+          app_name="$(basename "$src")"
+          echo "installing $app_name"
+          sudo rm -rf "/Applications/$app_name"
+          sudo ditto "$src" "/Applications/$app_name"
+          hdiutil detach "$mp" >/dev/null 2>&1 || true
+          sudo xattr -dr com.apple.quarantine "/Applications/$app_name" 2>/dev/null || true
+          echo "OPENCODE_APP=/Applications/$app_name" >> "$GITHUB_ENV"
+
+          echo "downloading OpenCode CLI"
+          curl -fL --connect-timeout 20 --max-time 600 --retry 3 --retry-delay 5 \
+            -o "$tmp/opencode.zip" \
+            https://opencode.ai/update/api/latest/cli/opencode/opencode-darwin-arm64.zip
+          mkdir -p "$tmp/cli"
+          unzip -o -q "$tmp/opencode.zip" -d "$tmp/cli"
+          bin="$(find "$tmp/cli" -type f -name opencode | head -1)"
+          if [ -z "$bin" ]; then
+            echo "ERROR: opencode binary not found in zip"
+            exit 1
+          fi
+          sudo install -m 755 "$bin" /usr/local/bin/opencode
+          /usr/local/bin/opencode --version
+          echo "OpenCode installed"
+
+      - name: 4. Final Status & Keep Alive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -72,6 +114,12 @@ jobs:
             *[Oo]nline*|*[Cc]onnected*) ;;
             *) echo "WARNING: AnyDesk reports '${ANYDESK_STATUS:-unknown}', not online." ;;
           esac
+          if [ "${OPEN_APPS:-1}" != "0" ]; then
+            open -a Xcode >/dev/null 2>&1 && echo "opened Xcode" || echo "WARNING: could not open Xcode"
+            if [ -n "${OPENCODE_APP:-}" ] && [ -d "$OPENCODE_APP" ]; then
+              open "$OPENCODE_APP" >/dev/null 2>&1 && echo "opened OpenCode" || echo "WARNING: could not open OpenCode"
+            fi
+          fi
           while [ "$(date +%s)" -lt "$end" ]; do
             if ! sudo -n launchctl print "system/$svc" 2>/dev/null | grep -q 'state = running'; then
               echo "WARNING: AnyDesk service is not running; restarting"
