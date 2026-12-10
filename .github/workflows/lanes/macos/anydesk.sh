@@ -132,13 +132,16 @@ run_root() {
 # TCC.db and to replayd's ScreenCaptureApprovals.plist. Failing here is not
 # fatal: the service/id/password still work, but a stream may be black.
 grant_tcc() {
+  TCC_STATE="skipped"
   db="$USER_HOME/Library/Application Support/com.apple.TCC/TCC.db"
   if [ ! -f "$db" ]; then
     log "TCC: user db not found at $db"
+    TCC_STATE="db-missing"
     return 0
   fi
   if ! command -v sqlite3 >/dev/null 2>&1; then
     log "TCC: sqlite3 not found"
+    TCC_STATE="no-sqlite"
     return 0
   fi
 
@@ -172,8 +175,10 @@ grant_tcc() {
   "
   if sqlite3 "$db" "$sql" 2>/tmp/ad-tcc.err; then
     log "TCC: granted screen capture / accessibility / post-event (user db)"
+    TCC_STATE="granted"
   else
     log "TCC: sqlite insert failed: $(head -1 /tmp/ad-tcc.err 2>/dev/null || true)"
+    TCC_STATE="sqlite-failed"
   fi
 
   approvals="$USER_HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
@@ -400,11 +405,13 @@ run_cli() {
 # does not cache a denial. Off by default: it touches TCC.db and is not needed
 # to get the service online.
 install_helper || log "continuing without the helper"
+TCC_STATE="skipped"
 if [ "${ANYDESK_GRANT_TCC:-0}" = "1" ]; then
   grant_tcc
 else
   log "TCC grant skipped (set ANYDESK_GRANT_TCC=1 to try)"
 fi
+log "TCC state: $TCC_STATE"
 install_service || { show_job system "$SERVICE_LABEL"; exit 1; }
 
 # wait for the service to create its global config
@@ -554,6 +561,7 @@ if [ -n "${GITHUB_ENV:-}" ]; then
     echo "ANYDESK_STATUS=$status"
     echo "ANYDESK_RELAY_STATE=${relay_state:-unknown}"
     echo "ANYDESK_SERVICE_ID=$service_id"
+    echo "ANYDESK_TCC_STATE=$TCC_STATE"
   } >> "$GITHUB_ENV"
 fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -565,6 +573,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| anydesk id | \`$service_id\` |"
     echo "| status | \`$status\` |"
     echo "| relay state | \`${relay_state:-unknown}\` |"
+    echo "| tcc | \`$TCC_STATE\` |"
     echo "| password | \`$pw\` |"
     echo "| alias | ${ANYDESK_ALIAS:--} |"
     echo "| tailscale | ${TAILSCALE_IP:--} |"
@@ -582,6 +591,7 @@ log "ID: $service_id"
 log "Password: $pw"
 log "Status: $status"
 log "Relay: ${relay_state:-unknown}"
+log "TCC: $TCC_STATE"
 log "Tailscale: ${TAILSCALE_IP:--}"
 log "========================================"
 
