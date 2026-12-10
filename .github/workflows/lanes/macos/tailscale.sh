@@ -1,4 +1,3 @@
-# .github/workflows/lanes/macos/tailscale.sh
 #!/bin/bash
 # Step 1: install + connect tailscale. Interactive login link when no authkey.
 set -euo pipefail
@@ -61,6 +60,10 @@ fi
 
 if [ "$up" = "1" ]; then
   log "Success."
+  # Tailscale's DNS proxy can break macOS GUI resolvers (Safari) while CLI
+  # tools still work. Keep the system resolver untouched; use the tailnet IP.
+  sudo tailscale set --accept-dns=false 2>/dev/null || true
+  log "accept-dns=false"
 else
   log "tailnet not authenticated; continuing"
 fi
