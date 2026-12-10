@@ -2,7 +2,7 @@
 #!/bin/bash
 # Step 2: install anydesk, set password, read id. Launch via `open` (GUI
 # session); no `--install` — on macOS that flag runs the app in the foreground
-# and never returns.
+# and never returns. Password is fed on stdin with sudo, per the macOS CLI docs.
 set -euo pipefail
 log() { printf '[anydesk] %s\n' "$*"; }
 
@@ -52,15 +52,28 @@ if [ -z "$pw" ]; then
 fi
 
 pw_ok=0
+# macOS CLI reads the password from stdin and needs admin rights:
+#   echo <password> | sudo AnyDesk --set-password
 log "setting password"
 for _ in $(seq 1 5); do
-  if "$AD" --set-password "$pw" >/dev/null 2>&1; then
+  if printf '%s\n' "$pw" | sudo -n "$AD" --set-password >/dev/null 2>&1; then
     log "password set"
     pw_ok=1
     break
   fi
   sleep 3
 done
+if [ "$pw_ok" != "1" ]; then
+  log "sudo attempt failed; retrying without sudo"
+  for _ in $(seq 1 3); do
+    if printf '%s\n' "$pw" | "$AD" --set-password >/dev/null 2>&1; then
+      log "password set (no sudo)"
+      pw_ok=1
+      break
+    fi
+    sleep 3
+  done
+fi
 if [ "$pw_ok" != "1" ]; then
   log "password NOT set — session must be accepted on the host side"
 fi
