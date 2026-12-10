@@ -1,15 +1,10 @@
-name: hybrid
+name: macos
 
 on:
   workflow_dispatch:
     inputs:
-      lane:
-        description: lane to run
-        type: choice
-        options: [windows, macos, both]
-        default: windows
       version:
-        description: macOS shortname (only used by macos lane)
+        description: macOS shortname
         type: choice
         options: [ventura, sonoma, monterey, big-sur, catalina]
         default: ventura
@@ -18,47 +13,18 @@ on:
         default: '6'
 
 concurrency:
-  group: hybrid-${{ inputs.lane }}
+  group: macos-lane
   cancel-in-progress: true
 
 jobs:
   # ---------------------------------------------------------------------------
-  # WINDOWS LANE — ephemeral windows runner, AnyDesk punches out, reachable by ID
-  # ---------------------------------------------------------------------------
-  windows:
-    if: ${{ inputs.lane == 'windows' || inputs.lane == 'both' }}
-    runs-on: windows-latest
-    timeout-minutes: 480
-    concurrency:
-      group: lane-windows
-      cancel-in-progress: true
-    env:
-      TAILSCALE_AUTHKEY:  ${{ secrets.TAILSCALE_AUTHKEY }}
-      TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
-      ANYDESK_PASSWORD:   ${{ secrets.ANYDESK_PASSWORD }}
-      ANYDESK_ALIAS:      ${{ vars.ANYDESK_ALIAS }}
-      HUB_URL:            ${{ secrets.HUB_URL }}
-      HUB_TOKEN:          ${{ secrets.HUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: install + register anydesk
-        shell: pwsh
-        run: ./lanes/windows/install-anydesk.ps1
-
-      - name: keepalive
-        shell: pwsh
-        run: ./lanes/windows/keepalive.ps1 -Hours ${{ inputs.hours }}
-
-  # ---------------------------------------------------------------------------
-  # PREFLIGHT — the macos lane needs YOUR kvm box. Fails fast with the reason
-  # instead of leaving macos queued forever.
+  # PREFLIGHT — the lane needs YOUR kvm box. Fails fast with the reason
+  # instead of leaving the run queued forever.
   #   required: repo variable MACOS_RUNNER_LABELS
   #   optional: secret RUNNER_ADMIN_TOKEN (repo Administration read) to verify
   #             a matching runner is online right now
   # ---------------------------------------------------------------------------
   preflight:
-    if: ${{ inputs.lane == 'macos' || inputs.lane == 'both' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -74,8 +40,8 @@ jobs:
           if not raw:
               sys.exit(
                   "MACOS_RUNNER_LABELS is not set. No KVM host is attached to this repo. "
-                  "Either register one (Settings > Actions > Runners > New self-hosted runner, "
-                  "labels: kvm) and then set the variable, or dispatch lane=windows."
+                  "Register one (Settings > Actions > Runners > New self-hosted runner, "
+                  "labels: kvm), then set the variable."
               )
           try:
               labels = json.loads(raw)
@@ -128,9 +94,6 @@ jobs:
     if: ${{ needs.preflight.result == 'success' }}
     runs-on: ${{ fromJSON(vars.MACOS_RUNNER_LABELS) }}
     timeout-minutes: 720
-    concurrency:
-      group: lane-macos
-      cancel-in-progress: true
     env:
       TAILSCALE_AUTHKEY:  ${{ secrets.TAILSCALE_AUTHKEY }}
       TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
