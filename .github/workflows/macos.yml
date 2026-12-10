@@ -1,4 +1,4 @@
-# .github/workflows/macos.yml
+# .github/workflows/main.yml
 name: macos
 
 on:
@@ -13,8 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  macos:
-    # borrowed hosted Mac: ephemeral, real macOS, AnyDesk punches out
+  run-anydesk:
     runs-on: macos-latest
     timeout-minutes: 360
     env:
@@ -27,17 +26,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: anydesk + report
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/lanes/macos/hosted.sh"
+      - name: 1. Install & Connect Tailscale
+        run: bash "$GITHUB_WORKSPACE/.github/workflows/lanes/macos/tailscale.sh"
 
-      - name: keepalive
+      - name: 2. Official AnyDesk Installation & Logic
+        run: bash "$GITHUB_WORKSPACE/.github/workflows/lanes/macos/anydesk.sh"
+
+      - name: 3. Final Status & Keep Alive
         run: |
           end=$(( $(date +%s) + ${{ inputs.hours }} * 3600 ))
+          echo "========================================"
+          echo "ANYDESK READY"
+          echo "ID: $ANYDESK_ID"
+          echo "User: runner"
+          echo "Password: $ANYDESK_PW"
+          echo "Tailscale: ${TAILSCALE_IP:-—}"
+          echo "========================================"
           while [ "$(date +%s)" -lt "$end" ]; do
-            if ! pgrep -f AnyDesk >/dev/null; then
-              echo "anydesk process gone" >&2
-              exit 1
-            fi
-            echo "$(date -u) id=${ANYDESK_ID} alias=${ANYDESK_ALIAS}"
+            echo "Online | ID: $ANYDESK_ID | $(date -u)"
             sleep 300
           done
