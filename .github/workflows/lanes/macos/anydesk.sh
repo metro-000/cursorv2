@@ -576,4 +576,13 @@ if [ -n "${HUB_URL:-}" ] && [ -n "${HUB_TOKEN:-}" ]; then
     macos "$service_id" "${TAILSCALE_IP:-}" "$(hostname)" || log "hub report failed"
 fi
 
+log "========================================"
+log "ANYDESK READY"
+log "ID: $service_id"
+log "Password: $pw"
+log "Status: $status"
+log "Relay: ${relay_state:-unknown}"
+log "Tailscale: ${TAILSCALE_IP:--}"
+log "========================================"
+
 log "done: id=$service_id status=$status relay=${relay_state:-unknown}"
