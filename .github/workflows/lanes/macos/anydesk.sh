@@ -1,7 +1,8 @@
-# .github/workflows/lanes/macos/anydesk.sh
+# .github/workflows/lanes/macos/anydesk.sh  (full replacement)
 #!/bin/bash
-# Step 2: install anydesk, set password, read id. Generated password when the
-# ANYDESK_PASSWORD secret is empty, exported for the keepalive banner.
+# Step 2: install anydesk, set password, read id. Launch via `open` (GUI
+# session); no `--install` — on macOS that flag runs the app in the foreground
+# and never returns.
 set -euo pipefail
 log() { printf '[anydesk] %s\n' "$*"; }
 
@@ -28,23 +29,40 @@ if [ ! -x "$AD" ]; then
   rm -rf /Applications/AnyDesk.app
   cp -R "$src" /Applications/
   hdiutil detach "$mp" >/dev/null 2>&1 || true
+  log "copied to /Applications"
   xattr -dr com.apple.quarantine /Applications/AnyDesk.app 2>/dev/null || true
 fi
 
-log "installing"
-"$AD" --install >/dev/null 2>&1 || true
-open -a AnyDesk 2>/dev/null || true
-sleep 10
+log "launching"
+open -a AnyDesk >/dev/null 2>&1 || true
+for _ in $(seq 1 20); do
+  pgrep -x AnyDesk >/dev/null && break
+  sleep 2
+done
+if ! pgrep -x AnyDesk >/dev/null; then
+  log "AnyDesk did not start; launching binary directly in background"
+  "$AD" >/dev/null 2>&1 &
+fi
+sleep 8
 
 pw="${ANYDESK_PASSWORD:-}"
 if [ -z "$pw" ]; then
   pw="Hybrid$(openssl rand -hex 4)"
   log "generated password"
 fi
-if "$AD" --set-password "$pw" >/dev/null 2>&1; then
-  log "password set"
-else
-  log "set-password failed"
+
+pw_ok=0
+log "setting password"
+for _ in $(seq 1 5); do
+  if "$AD" --set-password "$pw" >/dev/null 2>&1; then
+    log "password set"
+    pw_ok=1
+    break
+  fi
+  sleep 3
+done
+if [ "$pw_ok" != "1" ]; then
+  log "password NOT set — session must be accepted on the host side"
 fi
 
 if [ -n "${ANYDESK_ALIAS:-}" ]; then
@@ -53,9 +71,13 @@ fi
 
 log "fetching id"
 id=""
-for _ in $(seq 1 30); do
+for i in $(seq 1 45); do
   id="$("$AD" --get-id 2>/dev/null | head -1 | tr -d ' \r')"
   [ -n "$id" ] && [ "$id" != "0" ] && break
+  if [ "$i" = "15" ]; then
+    log "still no id; re-opening app"
+    open -a AnyDesk >/dev/null 2>&1 || true
+  fi
   sleep 4
 done
 if [ -z "$id" ] || [ "$id" = "0" ]; then
@@ -64,6 +86,10 @@ if [ -z "$id" ] || [ "$id" = "0" ]; then
 fi
 log "valid id found: $id"
 echo "::notice title=AnyDesk id::$id"
+
+if [ "$pw_ok" != "1" ]; then
+  pw="UNSET - accept session manually"
+fi
 
 if [ -n "${GITHUB_ENV:-}" ]; then
   { echo "ANYDESK_ID=$id"; echo "ANYDESK_PW=$pw"; } >> "$GITHUB_ENV"
