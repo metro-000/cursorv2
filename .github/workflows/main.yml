@@ -1,4 +1,3 @@
-# .github/workflows/main.yml
 name: macos
 
 on:
@@ -19,6 +18,7 @@ jobs:
     env:
       ANYDESK_PASSWORD:   ${{ secrets.ANYDESK_PASSWORD }}
       ANYDESK_ALIAS:      ${{ vars.ANYDESK_ALIAS }}
+      ANYDESK_GRANT_TCC:  ${{ vars.ANYDESK_GRANT_TCC }}
       TAILSCALE_AUTHKEY:  ${{ secrets.TAILSCALE_AUTHKEY }}
       TAILSCALE_HOSTNAME: ${{ vars.TAILSCALE_HOSTNAME }}
       HUB_URL:            ${{ secrets.HUB_URL }}
@@ -35,14 +35,30 @@ jobs:
       - name: 3. Final Status & Keep Alive
         run: |
           end=$(( $(date +%s) + ${{ inputs.hours }} * 3600 ))
+          ad=/Applications/AnyDesk.app/Contents/MacOS/AnyDesk
+          svc=com.philandro.anydesk.service
           echo "========================================"
           echo "ANYDESK READY"
           echo "ID: $ANYDESK_ID"
           echo "User: runner"
+          echo "Status: ${ANYDESK_STATUS:-unknown}"
+          echo "Service ID: ${ANYDESK_SERVICE_ID:-$ANYDESK_ID}"
+          echo "Relay: ${ANYDESK_RELAY_STATE:-unknown}"
           echo "Password: $ANYDESK_PW"
-          echo "Tailscale: ${TAILSCALE_IP:-—}"
+          echo "Tailscale: ${TAILSCALE_IP:--}"
           echo "========================================"
+          case "${ANYDESK_STATUS:-}" in
+            *[Oo]nline*|*[Cc]onnected*) ;;
+            *) echo "WARNING: AnyDesk reports '${ANYDESK_STATUS:-unknown}', not online." ;;
+          esac
           while [ "$(date +%s)" -lt "$end" ]; do
-            echo "Online | ID: $ANYDESK_ID | $(date -u)"
+            if ! sudo -n launchctl print "system/$svc" 2>/dev/null | grep -q 'state = running'; then
+              echo "WARNING: AnyDesk service is not running; restarting"
+              sudo -n launchctl kickstart -k "system/$svc" 2>/dev/null \
+                || sudo -n launchctl bootstrap system "/Library/LaunchDaemons/$svc.plist" 2>/dev/null \
+                || true
+            fi
+            st="$(sudo -n env HOME=/var/root "$ad" --get-status 2>/dev/null | head -1 | tr -d '\r' || true)"
+            echo "Online | ID: $ANYDESK_ID | status: ${st:-unknown} | $(date -u)"
             sleep 300
           done
